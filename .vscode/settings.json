@@ -23,6 +23,5 @@
     "editor.suggestSelection": "first",
     "editor.wordBasedSuggestions": "off"
   },
-  "dart.flutterSdkPath": null,
   "dart.openDevTools": "flutter"
 }
