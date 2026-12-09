@@ -1,25 +1,25 @@
-# Notefy — Visual Studio Code Workspace
+# Notefy — Notepad & AI Alerts
 
-This workspace includes both the **Flutter mobile app** (`flutter_app/lib/main.dart`) and the **full-stack TypeScript/React web app + Gemini AI backend** (`server.ts`, `src/`).
+Mobile-first notepad with AI voice-to-text transcription and proactive note notifications. Includes both a **Flutter mobile/desktop/web app** (`flutter_app/`) and a **full-stack Express + React/TypeScript AI backend & web app** (`server.ts`, `src/`).
 
-## Opening in VS Code
+## Prerequisites
 
-1. Open the root folder in **Visual Studio Code**.
-2. Install the recommended extensions prompted by `.vscode/extensions.json` (`Flutter`, `Dart`, `Tailwind CSS IntelliSense`, `ESLint`).
-3. Create a `.env` file from `.env.example` and set `GEMINI_API_KEY` for AI note analysis and voice transcription.
+- **Flutter SDK** `>= 3.47.0` (for `material_ui` and mobile/desktop/web builds)
+- **Node.js** `>= 20` (for the Express Gemini AI server and web app)
+- A **Gemini API key** (`GEMINI_API_KEY`)
 
-## Running the AI Backend & Web App
+## 1. Run the AI Backend & Web App
 
 ```bash
 npm install
+cp .env.example .env
+# Edit .env and set GEMINI_API_KEY="your-key"
 npm run dev
 ```
 
-Or press **F5** in VS Code and select **Run Web App & AI Server**.
+The AI server and web app run on `http://localhost:3000` (`GET /api/health`, `POST /api/transcribe`, `POST /api/analyze-notes`).
 
-## Running the Flutter App (`flutter_app`)
-
-From `flutter_app/` (or via **Terminal → Run Task → Flutter: Bootstrap Platform Folders**):
+## 2. Run the Flutter App Locally
 
 ```bash
 cd flutter_app
@@ -28,4 +28,35 @@ flutter pub get
 flutter run
 ```
 
-Then press **F5** in VS Code and select **Run Flutter App (main.dart)**.
+### Platform Microphone & Network Permissions
+
+After running `flutter create .`, add the required permissions if you build for mobile:
+
+- **Android** (`flutter_app/android/app/src/main/AndroidManifest.xml`, inside `<manifest>`):
+  ```xml
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  ```
+- **iOS / macOS** (`ios/Runner/Info.plist` and `macos/Runner/Info.plist`):
+  ```xml
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Notefy uses the microphone to transcribe voice notes.</string>
+  ```
+
+## 3. Publishing for Other Users
+
+1. **Deploy the AI backend (`server.ts`):**
+   Build and run in production with `GEMINI_API_KEY`, `NODE_ENV=production`, and optionally `CORS_ORIGIN`:
+   ```bash
+   npm install
+   npm run build
+   NODE_ENV=production npm start
+   ```
+2. **Build the Flutter app pointing to your live backend URL:**
+   Pass `API_BASE_URL` at compile time so every user's app connects to your deployed server automatically without manual setup:
+   ```bash
+   cd flutter_app
+   flutter build apk --release --dart-define=API_BASE_URL=https://your-backend-domain.com
+   flutter build appbundle --release --dart-define=API_BASE_URL=https://your-backend-domain.com
+   flutter build web --release --dart-define=API_BASE_URL=https://your-backend-domain.com
+   ```

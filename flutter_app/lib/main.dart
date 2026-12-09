@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
+import 'package:record/record.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const String _envApiBaseUrl = String.fromEnvironment('API_BASE_URL');
 
 void main() {
   runApp(const NotepadApp());
@@ -18,6 +22,23 @@ class NoteItem {
     required this.content,
     required this.updatedAt,
   });
+
+  factory NoteItem.fromJson(Map<String, dynamic> json) {
+    return NoteItem(
+      id: (json['id'] as String?) ??
+          'note-${DateTime.now().millisecondsSinceEpoch}',
+      title: (json['title'] as String?) ?? '',
+      content: (json['content'] as String?) ?? '',
+      updatedAt: (json['updatedAt'] as String?) ?? 'Saved',
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'title': title,
+        'content': content,
+        'updatedAt': updatedAt,
+      };
 
   final String id;
   String title;
@@ -34,6 +55,27 @@ class AlertItem {
     required this.title,
     required this.summary,
   });
+
+  factory AlertItem.fromJson(Map<String, dynamic> json) {
+    return AlertItem(
+      id: (json['id'] as String?) ??
+          'alert-${DateTime.now().millisecondsSinceEpoch}',
+      noteId: (json['noteId'] as String?) ?? '',
+      category: (json['category'] as String?) ?? 'Reminder',
+      dueLabel: (json['dueLabel'] as String?) ?? 'Upcoming',
+      title: (json['title'] as String?) ?? 'Note reminder',
+      summary: (json['summary'] as String?) ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'noteId': noteId,
+        'category': category,
+        'dueLabel': dueLabel,
+        'title': title,
+        'summary': summary,
+      };
 
   final String id;
   final String noteId;
@@ -61,8 +103,25 @@ class NotepadApp extends StatefulWidget {
 }
 
 class _NotepadAppState extends State<NotepadApp> {
+  final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
   bool _darkMode = false;
   Color _accentColor = const Color(0xFF2563EB);
+
+  @override
+  void initState() {
+    super.initState();
+    _loadTheme();
+  }
+
+  Future<void> _loadTheme() async {
+    final savedDark = await _prefs.getBool('notefy_dark_mode');
+    final savedAccent = await _prefs.getInt('notefy_accent_argb');
+    if (!mounted) return;
+    setState(() {
+      if (savedDark != null) _darkMode = savedDark;
+      if (savedAccent != null) _accentColor = Color(savedAccent);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -90,8 +149,14 @@ class _NotepadAppState extends State<NotepadApp> {
       home: NotepadShellPage(
         darkMode: _darkMode,
         accentColor: _accentColor,
-        onToggleDarkMode: (value) => setState(() => _darkMode = value),
-        onSelectAccentColor: (color) => setState(() => _accentColor = color),
+        onToggleDarkMode: (value) {
+          setState(() => _darkMode = value);
+          _prefs.setBool('notefy_dark_mode', value);
+        },
+        onSelectAccentColor: (color) {
+          setState(() => _accentColor = color);
+          _prefs.setInt('notefy_accent_argb', color.toARGB32());
+        },
       ),
     );
   }
@@ -116,23 +181,41 @@ class NotepadShellPage extends StatefulWidget {
 }
 
 class _NotepadShellPageState extends State<NotepadShellPage> {
+  final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _bodyController = TextEditingController();
   final TextEditingController _searchController = TextEditingController();
+  late final TextEditingController _serverUrlController;
+
+  final AudioRecorder _audioRecorder = AudioRecorder();
+  StreamSubscription<Uint8List>? _audioSub;
+  final List<Uint8List> _recordedChunks = <Uint8List>[];
 
   int _selectedSection = 0;
   bool _isRecording = false;
+  bool _isTranscribing = false;
   bool _isAnalyzingNotes = false;
+  bool _isTestingServer = false;
   String? _aiError;
+  String? _serverStatus;
   String _searchQuery = '';
   Timer? _analyzeDebounce;
 
-  String get _backendBaseUrl {
-    if (!kIsWeb && Platform.isAndroid) {
+  String get _defaultBackendBaseUrl {
+    if (_envApiBaseUrl.trim().isNotEmpty) {
+      return _envApiBaseUrl.trim();
+    }
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       return 'http://10.0.2.2:3000';
     }
     return 'http://localhost:3000';
+  }
+
+  String get _resolvedBackendUrl {
+    final raw = _serverUrlController.text.trim();
+    final base = raw.isEmpty ? _defaultBackendBaseUrl : raw;
+    return base.endsWith('/') ? base.substring(0, base.length - 1) : base;
   }
 
   // Text formatting state
@@ -214,20 +297,104 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
   @override
   void initState() {
     super.initState();
+    _serverUrlController = TextEditingController(text: _defaultBackendBaseUrl);
     _activeNoteId = _notes.first.id;
     _loadNoteIntoControllers(_notes.first);
     _titleController.addListener(_onTitleChanged);
     _bodyController.addListener(_onBodyChanged);
+    _loadPersistedState();
+  }
+
+  Future<void> _loadPersistedState() async {
+    try {
+      final notesJson = await _prefs.getString('notefy_notes_v1');
+      final alertsJson = await _prefs.getString('notefy_alerts_v1');
+      final savedActiveId = await _prefs.getString('notefy_active_note_id');
+      final savedProactive = await _prefs.getBool('notefy_proactive');
+      final savedDigest = await _prefs.getBool('notefy_digest');
+      final savedDeadline = await _prefs.getBool('notefy_deadline');
+      final savedCadenceIndex = await _prefs.getInt('notefy_cadence');
+      final savedServerUrl = await _prefs.getString('notefy_server_url');
+
+      if (!mounted) return;
+      setState(() {
+        if (notesJson != null && notesJson.isNotEmpty) {
+          final decoded = jsonDecode(notesJson) as List<dynamic>;
+          _notes
+            ..clear()
+            ..addAll(
+              decoded.map(
+                (item) => NoteItem.fromJson(item as Map<String, dynamic>),
+              ),
+            );
+        }
+        if (alertsJson != null && alertsJson.isNotEmpty) {
+          final decoded = jsonDecode(alertsJson) as List<dynamic>;
+          _alerts
+            ..clear()
+            ..addAll(
+              decoded.map(
+                (item) => AlertItem.fromJson(item as Map<String, dynamic>),
+              ),
+            );
+        }
+        if (savedActiveId != null &&
+            _notes.any((n) => n.id == savedActiveId)) {
+          _activeNoteId = savedActiveId;
+        } else if (_notes.isNotEmpty) {
+          _activeNoteId = _notes.first.id;
+        } else {
+          _activeNoteId = '';
+        }
+        if (savedProactive != null) _proactiveReminders = savedProactive;
+        if (savedDigest != null) _morningDigest = savedDigest;
+        if (savedDeadline != null) _deadlineDetection = savedDeadline;
+        if (savedCadenceIndex != null &&
+            savedCadenceIndex >= 0 &&
+            savedCadenceIndex < AlertCadence.values.length) {
+          _cadence = AlertCadence.values[savedCadenceIndex];
+        }
+        if (savedServerUrl != null && savedServerUrl.trim().isNotEmpty) {
+          _serverUrlController.text = savedServerUrl.trim();
+        }
+      });
+      _loadNoteIntoControllers(_activeNote);
+    } catch (_) {
+      // Ignore corrupt local cache and fall back to defaults.
+    }
+  }
+
+  Future<void> _persistNotesAndAlerts() async {
+    await _prefs.setString(
+      'notefy_notes_v1',
+      jsonEncode(_notes.map((n) => n.toJson()).toList()),
+    );
+    await _prefs.setString(
+      'notefy_alerts_v1',
+      jsonEncode(_alerts.map((a) => a.toJson()).toList()),
+    );
+    await _prefs.setString('notefy_active_note_id', _activeNoteId);
+  }
+
+  Future<void> _persistPreferences() async {
+    await _prefs.setBool('notefy_proactive', _proactiveReminders);
+    await _prefs.setBool('notefy_digest', _morningDigest);
+    await _prefs.setBool('notefy_deadline', _deadlineDetection);
+    await _prefs.setInt('notefy_cadence', _cadence.index);
+    await _prefs.setString('notefy_server_url', _serverUrlController.text.trim());
   }
 
   @override
   void dispose() {
     _analyzeDebounce?.cancel();
+    _audioSub?.cancel();
+    _audioRecorder.dispose();
     _titleController.removeListener(_onTitleChanged);
     _bodyController.removeListener(_onBodyChanged);
     _titleController.dispose();
     _bodyController.dispose();
     _searchController.dispose();
+    _serverUrlController.dispose();
     super.dispose();
   }
 
@@ -256,6 +423,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
         current.title = _titleController.text;
         current.updatedAt = 'Edited just now';
       });
+      _persistNotesAndAlerts();
       _scheduleAiAnalysis();
     }
   }
@@ -277,6 +445,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
         current.content = newText;
         current.updatedAt = 'Edited just now';
       });
+      _persistNotesAndAlerts();
       _scheduleAiAnalysis();
     }
   }
@@ -307,36 +476,34 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
     });
 
     try {
-      final client = HttpClient();
-      final request =
-          await client.postUrl(Uri.parse('$_backendBaseUrl/api/analyze-notes'));
-      request.headers.contentType = ContentType.json;
-      request.write(
-        jsonEncode(<String, dynamic>{
-          'notes': _notes
-              .map(
-                (n) => <String, String>{
-                  'id': n.id,
-                  'title': n.title,
-                  'content': n.content,
-                },
-              )
-              .toList(),
-          'preferences': <String, bool>{
-            'proactiveReminders': _proactiveReminders,
-            'morningDigest': _morningDigest,
-            'deadlineDetection': _deadlineDetection,
-          },
-        }),
-      );
+      final response = await http
+          .post(
+            Uri.parse('$_resolvedBackendUrl/api/analyze-notes'),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'notes': _notes
+                  .map(
+                    (n) => <String, String>{
+                      'id': n.id,
+                      'title': n.title,
+                      'content': n.content,
+                    },
+                  )
+                  .toList(),
+              'preferences': <String, bool>{
+                'proactiveReminders': _proactiveReminders,
+                'morningDigest': _morningDigest,
+                'deadlineDetection': _deadlineDetection,
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
 
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      client.close();
-
-      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException(
+        throw Exception(
           (decoded['error'] as String?) ?? 'AI note analysis failed.',
         );
       }
@@ -375,6 +542,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
           ..clear()
           ..addAll(parsedAlerts);
       });
+      _persistNotesAndAlerts();
 
       if (notifyOnNew && newestAlert != null) {
         final target = newestAlert;
@@ -390,14 +558,65 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       }
     } catch (error) {
       if (!mounted) return;
+      final friendly = _formatAiError(error);
       setState(() {
-        _aiError = error.toString();
+        _aiError = friendly;
       });
     } finally {
       if (mounted) {
         setState(() {
           _isAnalyzingNotes = false;
         });
+      }
+    }
+  }
+
+  String _formatAiError(Object error) {
+    final raw = error.toString();
+    if (raw.contains('Connection refused') ||
+        raw.contains('Failed host lookup') ||
+        raw.contains('ClientException') ||
+        raw.contains('TimeoutException') ||
+        raw.contains('XMLHttpRequest error')) {
+      return 'Cannot reach AI server at $_resolvedBackendUrl. Start the backend with "npm run dev" (with GEMINI_API_KEY in .env) or update the AI Server URL in Settings.';
+    }
+    return raw.replaceFirst('Exception: ', '');
+  }
+
+  Future<void> _testServerConnection() async {
+    if (_isTestingServer) return;
+    setState(() {
+      _isTestingServer = true;
+      _serverStatus = null;
+    });
+
+    try {
+      final response = await http
+          .get(Uri.parse('$_resolvedBackendUrl/api/health'))
+          .timeout(const Duration(seconds: 8));
+      if (!mounted) return;
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+        final hasKey = decoded['hasGeminiKey'] == true;
+        setState(() {
+          _serverStatus = hasKey
+              ? 'Connected to AI server (GEMINI_API_KEY configured).'
+              : 'Server reachable, but GEMINI_API_KEY is missing in .env.';
+        });
+      } else {
+        setState(() {
+          _serverStatus =
+              'Server responded with HTTP ${response.statusCode}.';
+        });
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _serverStatus = _formatAiError(error);
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isTestingServer = false);
       }
     }
   }
@@ -412,6 +631,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       _selectedSection = 0;
     });
     _loadNoteIntoControllers(target);
+    _persistNotesAndAlerts();
   }
 
   void _createNewNote() {
@@ -427,6 +647,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       _selectedSection = 0;
     });
     _loadNoteIntoControllers(newNote);
+    _persistNotesAndAlerts();
   }
 
   void _deleteNote(String noteId) {
@@ -437,6 +658,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
         _loadNoteIntoControllers(_activeNote);
       }
     });
+    _persistNotesAndAlerts();
   }
 
   void _insertLinePrefix(String prefix, {bool numbered = false}) {
@@ -496,21 +718,208 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
     });
   }
 
-  void _toggleVoiceRecording() {
-    setState(() {
-      _isRecording = !_isRecording;
-    });
+  Future<void> _toggleVoiceRecording() async {
+    if (_isTranscribing) return;
+    if (_isRecording) {
+      await _stopAndTranscribe();
+    } else {
+      await _startRecording();
+    }
+  }
 
-    if (!_isRecording) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Connect your speech-to-text or audio transcription service to append dictated text here.',
+  Future<void> _startRecording() async {
+    try {
+      final hasPermission = await _audioRecorder.hasPermission();
+      if (!hasPermission) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Microphone permission is required to record voice notes.',
+            ),
           ),
-          duration: Duration(seconds: 3),
+        );
+        return;
+      }
+
+      _recordedChunks.clear();
+      const config = RecordConfig(
+        encoder: AudioEncoder.pcm16bits,
+        sampleRate: 16000,
+        numChannels: 1,
+      );
+
+      final stream = await _audioRecorder.startStream(config);
+      _audioSub?.cancel();
+      _audioSub = stream.listen(
+        (chunk) => _recordedChunks.add(chunk),
+        onError: (Object error) {
+          if (!mounted) return;
+          setState(() {
+            _isRecording = false;
+            _aiError = 'Microphone stream error: $error';
+          });
+        },
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _isRecording = true;
+        _aiError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isRecording = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not start voice recording: $error'),
         ),
       );
     }
+  }
+
+  Future<void> _stopAndTranscribe() async {
+    setState(() {
+      _isRecording = false;
+      _isTranscribing = true;
+      _aiError = null;
+    });
+
+    try {
+      await _audioSub?.cancel();
+      _audioSub = null;
+      await _audioRecorder.stop();
+
+      final totalBytes = _recordedChunks.fold<int>(
+        0,
+        (sum, chunk) => sum + chunk.length,
+      );
+      if (totalBytes < 800) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'No audio captured. Hold or speak clearly before tapping stop.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      final pcmBytes = Uint8List(totalBytes);
+      var offset = 0;
+      for (final chunk in _recordedChunks) {
+        pcmBytes.setRange(offset, offset + chunk.length, chunk);
+        offset += chunk.length;
+      }
+      _recordedChunks.clear();
+
+      final wavBytes = _wrapPcmAsWav(pcmBytes);
+      final response = await http
+          .post(
+            Uri.parse('$_resolvedBackendUrl/api/transcribe'),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, String>{
+              'audioBase64': base64Encode(wavBytes),
+              'mimeType': 'audio/wav',
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          (decoded['error'] as String?) ?? 'Voice transcription failed.',
+        );
+      }
+
+      final transcript = ((decoded['text'] as String?) ?? '').trim();
+      if (!mounted) return;
+
+      if (transcript.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No spoken words were detected in that recording.'),
+          ),
+        );
+        return;
+      }
+
+      _appendTranscriptToActiveNote(transcript);
+    } catch (error) {
+      if (!mounted) return;
+      final friendly = _formatAiError(error);
+      setState(() {
+        _aiError = friendly;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendly),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isTranscribing = false;
+        });
+      }
+    }
+  }
+
+  void _appendTranscriptToActiveNote(String transcript) {
+    if (_activeNote == null) {
+      _createNewNote();
+    }
+    setState(() {
+      _selectedSection = 0;
+    });
+    final existing = _bodyController.text;
+    final separator = existing.trim().isEmpty
+        ? ''
+        : (existing.endsWith('\n') || existing.endsWith(' ') ? '' : ' ');
+    final updated = '$existing$separator$transcript';
+    _bodyController.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: updated.length),
+    );
+  }
+
+  Uint8List _wrapPcmAsWav(
+    Uint8List pcmBytes, {
+    int sampleRate = 16000,
+    int channels = 1,
+    int bitsPerSample = 16,
+  }) {
+    final dataSize = pcmBytes.length;
+    final byteRate = sampleRate * channels * (bitsPerSample ~/ 8);
+    final blockAlign = channels * (bitsPerSample ~/ 8);
+    final wav = Uint8List(44 + dataSize);
+    final header = ByteData.view(wav.buffer);
+
+    // RIFF header
+    wav.setRange(0, 4, const <int>[0x52, 0x49, 0x46, 0x46]); // RIFF
+    header.setUint32(4, 36 + dataSize, Endian.little);
+    wav.setRange(8, 12, const <int>[0x57, 0x41, 0x56, 0x45]); // WAVE
+    // fmt subchunk
+    wav.setRange(12, 16, const <int>[0x66, 0x6D, 0x74, 0x20]); // fmt
+    header.setUint32(16, 16, Endian.little);
+    header.setUint16(20, 1, Endian.little); // PCM
+    header.setUint16(22, channels, Endian.little);
+    header.setUint32(24, sampleRate, Endian.little);
+    header.setUint32(28, byteRate, Endian.little);
+    header.setUint16(32, blockAlign, Endian.little);
+    header.setUint16(34, bitsPerSample, Endian.little);
+    // data subchunk
+    wav.setRange(36, 40, const <int>[0x64, 0x61, 0x74, 0x61]); // data
+    header.setUint32(40, dataSize, Endian.little);
+    wav.setRange(44, 44 + dataSize, pcmBytes);
+
+    return wav;
   }
 
   @override
@@ -844,28 +1253,32 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
         child: Stack(
           alignment: Alignment.center,
           children: [
-            if (_isRecording)
-              const Align(
+            if (_isRecording || _isTranscribing)
+              Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  'Recording...',
+                  _isRecording ? 'Recording...' : 'Transcribing...',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xFFDC2626),
+                    color: _isRecording
+                        ? const Color(0xFFDC2626)
+                        : mutedTextColor,
                   ),
                 ),
               ),
             Align(
               alignment: Alignment.center,
               child: InkWell(
-                onTap: _toggleVoiceRecording,
+                onTap: _isTranscribing ? null : _toggleVoiceRecording,
                 customBorder: const CircleBorder(),
                 child: Container(
                   width: 44,
                   height: 44,
                   decoration: BoxDecoration(
-                    color: const Color(0xFFDC2626),
+                    color: _isTranscribing
+                        ? const Color(0xFFEF4444)
+                        : const Color(0xFFDC2626),
                     shape: BoxShape.circle,
                     boxShadow: _isRecording
                         ? [
@@ -877,11 +1290,22 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                           ]
                         : null,
                   ),
-                  child: Icon(
-                    _isRecording ? Icons.stop : Icons.mic,
-                    color: Colors.white,
-                    size: 20,
-                  ),
+                  child: _isTranscribing
+                      ? const Center(
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          ),
+                        )
+                      : Icon(
+                          _isRecording ? Icons.stop : Icons.mic,
+                          color: Colors.white,
+                          size: 20,
+                        ),
                 ),
               ),
             ),
@@ -1242,9 +1666,13 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                         IconButton(
                           icon: const Icon(Icons.close, size: 18),
                           tooltip: 'Dismiss',
-                          onPressed: () => setState(
-                            () => _alerts.removeWhere((a) => a.id == alert.id),
-                          ),
+                          onPressed: () {
+                            setState(
+                              () =>
+                                  _alerts.removeWhere((a) => a.id == alert.id),
+                            );
+                            _persistNotesAndAlerts();
+                          },
                         ),
                       ],
                     ),
@@ -1279,9 +1707,13 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                         ),
                         const SizedBox(width: 8),
                         TextButton(
-                          onPressed: () => setState(
-                            () => _alerts.removeWhere((a) => a.id == alert.id),
-                          ),
+                          onPressed: () {
+                            setState(
+                              () =>
+                                  _alerts.removeWhere((a) => a.id == alert.id),
+                            );
+                            _persistNotesAndAlerts();
+                          },
                           child: const Text('Dismiss'),
                         ),
                       ],
@@ -1332,6 +1764,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                   value: _proactiveReminders,
                   onChanged: (val) {
                     setState(() => _proactiveReminders = val);
+                    _persistPreferences();
                     _scheduleAiAnalysis();
                   },
                 ),
@@ -1344,6 +1777,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                   value: _morningDigest,
                   onChanged: (val) {
                     setState(() => _morningDigest = val);
+                    _persistPreferences();
                     _scheduleAiAnalysis();
                   },
                 ),
@@ -1356,6 +1790,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                   value: _deadlineDetection,
                   onChanged: (val) {
                     setState(() => _deadlineDetection = val);
+                    _persistPreferences();
                     _scheduleAiAnalysis();
                   },
                 ),
@@ -1547,8 +1982,86 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                 selected: <AlertCadence>{_cadence},
                 onSelectionChanged: (selection) {
                   setState(() => _cadence = selection.first);
+                  _persistPreferences();
                 },
               ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: cardColor,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: borderColor),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'AI Backend Server',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: primaryTextColor,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Used for voice transcription and AI note alerts. Set API_BASE_URL at build time or point to your running server.',
+                style: TextStyle(fontSize: 12, color: mutedTextColor),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _serverUrlController,
+                onChanged: (_) => _persistPreferences(),
+                style: TextStyle(fontSize: 13, color: primaryTextColor),
+                decoration: InputDecoration(
+                  hintText: _defaultBackendBaseUrl,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  FilledButton(
+                    onPressed:
+                        _isTestingServer ? null : _testServerConnection,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: widget.accentColor,
+                    ),
+                    child: Text(
+                      _isTestingServer ? 'Checking...' : 'Test Connection',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _serverUrlController.text = _defaultBackendBaseUrl;
+                        _serverStatus = null;
+                      });
+                      _persistPreferences();
+                    },
+                    child: const Text('Reset Default'),
+                  ),
+                ],
+              ),
+              if (_serverStatus != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _serverStatus!,
+                  style: TextStyle(fontSize: 12, color: mutedTextColor),
+                ),
+              ],
             ],
           ),
         ),

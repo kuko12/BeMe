@@ -31,7 +31,36 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
+  const configuredCorsOrigin = (process.env.CORS_ORIGIN || '*').trim();
+  const allowedOrigins = configuredCorsOrigin === '*'
+    ? null
+    : new Set(configuredCorsOrigin.split(',').map((o) => o.trim()).filter(Boolean));
+
+  app.use((req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    if (!allowedOrigins) {
+      res.header('Access-Control-Allow-Origin', '*');
+    } else if (requestOrigin && allowedOrigins.has(requestOrigin)) {
+      res.header('Access-Control-Allow-Origin', requestOrigin);
+      res.header('Vary', 'Origin');
+    }
+    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '15mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
 
   app.post('/api/transcribe', async (req, res) => {
     try {
