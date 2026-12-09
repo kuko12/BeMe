@@ -6,10 +6,16 @@ import {
   Bell,
   Bold,
   Check,
+  FileAudio,
+  Globe,
   Italic,
+  Languages,
   Lightbulb,
   List,
+  ListChecks,
   ListOrdered,
+  MapPin,
+  MessageSquare,
   Moon,
   Quote,
   Redo2,
@@ -25,23 +31,43 @@ import { UI_COLOR_OPTIONS } from '../theme';
 import {
   AlertItem,
   AssistantPreferences,
+  ChatMessage,
+  ChatMode,
   NavTab,
   NoteItem,
+  NoteTriageResult,
+  ResearchMode,
   ThemeSettings,
   UiColorId,
 } from '../types';
 import { sanitizeNoteHtml } from '../utils/sanitizeHtml';
+import { AiChatView } from './AiChatView';
+import { LiveTranslateView } from './LiveTranslateView';
+import { ResearchMapView } from './ResearchMapView';
+import { TriageView } from './TriageView';
 
 interface BodyProps {
   activeTab: NavTab;
+  notes: NoteItem[];
   activeNote: NoteItem | null;
   alerts: AlertItem[];
   preferences: AssistantPreferences;
   theme: ThemeSettings;
   voiceInsertToken: { id: number; noteId: string; text: string } | null;
+  liveInterimTranscript: string;
   voiceError: string | null;
   isAnalyzingNotes: boolean;
   aiError: string | null;
+  chatMessages: ChatMessage[];
+  chatMode: ChatMode;
+  chatIncludeNote: boolean;
+  isChatSending: boolean;
+  chatError: string | null;
+  researchMode: ResearchMode;
+  researchQuery: string;
+  triageByNoteId: Record<string, NoteTriageResult>;
+  isScoringNotes: boolean;
+  triageError: string | null;
   onDismissVoiceError: () => void;
   onDismissAiError: () => void;
   onAnalyzeNotes: () => void;
@@ -55,6 +81,18 @@ interface BodyProps {
   onUpdatePreferences: (patch: Partial<AssistantPreferences>) => void;
   onUpdateTheme: (patch: Partial<ThemeSettings>) => void;
   onSelectTab: (tab: NavTab) => void;
+  onTranscribeAudioFile: (file: File) => void;
+  onChangeChatMode: (mode: ChatMode) => void;
+  onToggleChatNoteContext: (next: boolean) => void;
+  onSendChatMessage: (text: string) => void;
+  onClearChat: () => void;
+  onDismissChatError: () => void;
+  onInsertIntoActiveNote: (text: string) => void;
+  onOpenResearch: (mode: ResearchMode, initialQuery?: string) => void;
+  onChangeResearchMode: (mode: ResearchMode) => void;
+  onScoreNotes: (singleNoteId?: string) => void;
+  onSortNotesByPriority: () => void;
+  onDismissTriageError: () => void;
 }
 
 interface ActiveFormats {
@@ -92,14 +130,26 @@ const TEXT_SIZE_OPTIONS = [
 
 export function Body({
   activeTab,
+  notes,
   activeNote,
   alerts,
   preferences,
   theme,
   voiceInsertToken,
+  liveInterimTranscript,
   voiceError,
   isAnalyzingNotes,
   aiError,
+  chatMessages,
+  chatMode,
+  chatIncludeNote,
+  isChatSending,
+  chatError,
+  researchMode,
+  researchQuery,
+  triageByNoteId,
+  isScoringNotes,
+  triageError,
   onDismissVoiceError,
   onDismissAiError,
   onAnalyzeNotes,
@@ -110,8 +160,21 @@ export function Body({
   onUpdatePreferences,
   onUpdateTheme,
   onSelectTab,
+  onTranscribeAudioFile,
+  onChangeChatMode,
+  onToggleChatNoteContext,
+  onSendChatMessage,
+  onClearChat,
+  onDismissChatError,
+  onInsertIntoActiveNote,
+  onOpenResearch,
+  onChangeResearchMode,
+  onScoreNotes,
+  onSortNotesByPriority,
+  onDismissTriageError,
 }: BodyProps) {
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const lastLoadedNoteIdRef = useRef<string | null>(null);
   const lastAppliedVoiceIdRef = useRef<number>(0);
@@ -157,7 +220,10 @@ export function Body({
     editor.focus();
     const selection = window.getSelection();
     if (!selection) return;
-    if (savedRangeRef.current && editor.contains(savedRangeRef.current.commonAncestorContainer)) {
+    if (
+      savedRangeRef.current &&
+      editor.contains(savedRangeRef.current.commonAncestorContainer)
+    ) {
       selection.removeAllRanges();
       selection.addRange(savedRangeRef.current);
     }
@@ -179,7 +245,7 @@ export function Body({
     }
   }, [activeTab, activeNote]);
 
-  // Append newly transcribed voice text into the active note editor
+  // Append newly transcribed or inserted AI text into the active note editor
   useEffect(() => {
     if (
       !voiceInsertToken ||
@@ -198,9 +264,20 @@ export function Body({
     if (!spokenText) return;
 
     const currentText = (editor.textContent ?? '').trim();
-    const spacer = currentText.length > 0 ? ' ' : '';
-    const textNode = document.createTextNode(`${spacer}${spokenText}`);
-    editor.appendChild(textNode);
+    if (spokenText.includes('\n')) {
+      if (currentText.length > 0) {
+        editor.appendChild(document.createElement('br'));
+        editor.appendChild(document.createElement('br'));
+      }
+      const lines = spokenText.split('\n');
+      lines.forEach((line, idx) => {
+        if (idx > 0) editor.appendChild(document.createElement('br'));
+        editor.appendChild(document.createTextNode(line));
+      });
+    } else {
+      const spacer = currentText.length > 0 ? ' ' : '';
+      editor.appendChild(document.createTextNode(`${spacer}${spokenText}`));
+    }
 
     const sanitized = sanitizeNoteHtml(editor.innerHTML);
     onUpdateNote(activeNote.id, { content: sanitized });
@@ -229,6 +306,8 @@ export function Body({
     saveSelectionRange();
   };
 
+  const activeTriage = activeNote ? triageByNoteId[activeNote.id] : undefined;
+
   return (
     <main className="flex-1 flex flex-col w-full bg-white dark:bg-slate-950 min-h-0">
       {activeTab === 'notes' && (
@@ -252,7 +331,27 @@ export function Body({
                     placeholder="Title"
                     className="w-full font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-600 bg-transparent focus:outline-none"
                   />
+                  {activeTriage && (
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 capitalize tabular-nums">
+                      {activeTriage.category} · Priority: {activeTriage.urgencyLabel} ({activeTriage.urgencyScore.toFixed(1)}/{activeTriage.urgencyMax}) ·{' '}
+                      {activeTriage.isActionable ? 'Actionable' : 'Reference'}
+                    </p>
+                  )}
                 </div>
+
+                {/* Live Interim Dictation Strip */}
+                {liveInterimTranscript && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="mt-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 shrink-0"
+                  >
+                    <span className="font-medium text-red-600 dark:text-red-400 mr-1.5">
+                      Live:
+                    </span>
+                    <span>{liveInterimTranscript}</span>
+                  </div>
+                )}
 
                 {/* Rest of body: Rich-text writing canvas */}
                 <div className="flex-1 min-h-0 overflow-y-auto py-4">
@@ -292,6 +391,66 @@ export function Body({
                   </button>
                 </div>
               )}
+
+              {/* Quick Editor AI Actions */}
+              <div className="w-full border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 shrink-0">
+                <div className="mx-auto flex max-w-4xl items-center gap-1.5 overflow-x-auto px-3 py-1.5 sm:px-8">
+                  <QuickAiButton
+                    icon={<MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label="Ask Chat"
+                    onClick={() => onSelectTab('chat')}
+                  />
+                  <QuickAiButton
+                    icon={<ListChecks className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label={isScoringNotes ? 'Scoring...' : 'Score Note'}
+                    disabled={isScoringNotes}
+                    onClick={() => onScoreNotes(activeNote.id)}
+                  />
+                  <QuickAiButton
+                    icon={<Globe className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label="Web Search"
+                    onClick={() =>
+                      onOpenResearch(
+                        'search',
+                        activeNote.title.trim() || '',
+                      )
+                    }
+                  />
+                  <QuickAiButton
+                    icon={<MapPin className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label="Nearby Map"
+                    onClick={() =>
+                      onOpenResearch(
+                        'maps',
+                        activeNote.title.trim() || '',
+                      )
+                    }
+                  />
+                  <QuickAiButton
+                    icon={<Languages className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label="Translate"
+                    onClick={() => onSelectTab('translate')}
+                  />
+                  <QuickAiButton
+                    icon={<FileAudio className="h-3.5 w-3.5" aria-hidden="true" />}
+                    label="Audio File"
+                    onClick={() => audioInputRef.current?.click()}
+                  />
+                  <input
+                    ref={audioInputRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        onTranscribeAudioFile(file);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
 
               {/* Bottom of Body: Text Writing Features Toolbar */}
               <div
@@ -466,6 +625,50 @@ export function Body({
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'chat' && (
+        <AiChatView
+          activeNote={activeNote}
+          messages={chatMessages}
+          mode={chatMode}
+          includeNoteContext={chatIncludeNote}
+          isSending={isChatSending}
+          error={chatError}
+          onChangeMode={onChangeChatMode}
+          onToggleNoteContext={onToggleChatNoteContext}
+          onSendMessage={onSendChatMessage}
+          onClearChat={onClearChat}
+          onInsertIntoNote={onInsertIntoActiveNote}
+          onDismissError={onDismissChatError}
+        />
+      )}
+
+      {activeTab === 'translate' && (
+        <LiveTranslateView onInsertIntoNote={onInsertIntoActiveNote} />
+      )}
+
+      {activeTab === 'research' && (
+        <ResearchMapView
+          mode={researchMode}
+          initialQuery={researchQuery}
+          activeNote={activeNote}
+          onChangeMode={onChangeResearchMode}
+          onInsertIntoNote={onInsertIntoActiveNote}
+        />
+      )}
+
+      {activeTab === 'triage' && (
+        <TriageView
+          notes={notes}
+          triageByNoteId={triageByNoteId}
+          isScoring={isScoringNotes}
+          error={triageError}
+          onScoreAllNotes={() => onScoreNotes()}
+          onSortNotesByPriority={onSortNotesByPriority}
+          onOpenNote={onOpenNoteFromAlert}
+          onDismissError={onDismissTriageError}
+        />
       )}
 
       {activeTab === 'alerts' && (
@@ -856,6 +1059,30 @@ export function Body({
         </section>
       )}
     </main>
+  );
+}
+
+function QuickAiButton({
+  icon,
+  label,
+  disabled,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
   );
 }
 

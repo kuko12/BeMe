@@ -6,93 +6,15 @@ import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import 'ai_models.dart';
+import 'ai_views.dart';
 
 const String _envApiBaseUrl = String.fromEnvironment('API_BASE_URL');
 
 void main() {
   runApp(const NotepadApp());
-}
-
-enum AlertCadence { immediate, hourly, daily }
-
-class NoteItem {
-  NoteItem({
-    required this.id,
-    required this.title,
-    required this.content,
-    required this.updatedAt,
-  });
-
-  factory NoteItem.fromJson(Map<String, dynamic> json) {
-    return NoteItem(
-      id: (json['id'] as String?) ??
-          'note-${DateTime.now().millisecondsSinceEpoch}',
-      title: (json['title'] as String?) ?? '',
-      content: (json['content'] as String?) ?? '',
-      updatedAt: (json['updatedAt'] as String?) ?? 'Saved',
-    );
-  }
-
-  Map<String, dynamic> toJson() => <String, dynamic>{
-        'id': id,
-        'title': title,
-        'content': content,
-        'updatedAt': updatedAt,
-      };
-
-  final String id;
-  String title;
-  String content;
-  String updatedAt;
-}
-
-class AlertItem {
-  AlertItem({
-    required this.id,
-    required this.noteId,
-    required this.category,
-    required this.dueLabel,
-    required this.title,
-    required this.summary,
-  });
-
-  factory AlertItem.fromJson(Map<String, dynamic> json) {
-    return AlertItem(
-      id: (json['id'] as String?) ??
-          'alert-${DateTime.now().millisecondsSinceEpoch}',
-      noteId: (json['noteId'] as String?) ?? '',
-      category: (json['category'] as String?) ?? 'Reminder',
-      dueLabel: (json['dueLabel'] as String?) ?? 'Upcoming',
-      title: (json['title'] as String?) ?? 'Note reminder',
-      summary: (json['summary'] as String?) ?? '',
-    );
-  }
-
-  Map<String, dynamic> toJson() => <String, dynamic>{
-        'id': id,
-        'noteId': noteId,
-        'category': category,
-        'dueLabel': dueLabel,
-        'title': title,
-        'summary': summary,
-      };
-
-  final String id;
-  final String noteId;
-  final String category;
-  final String dueLabel;
-  final String title;
-  final String summary;
-}
-
-class UiColorPreset {
-  const UiColorPreset({
-    required this.label,
-    required this.color,
-  });
-
-  final String label;
-  final Color color;
 }
 
 class NotepadApp extends StatefulWidget {
@@ -190,17 +112,42 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
 
   final AudioRecorder _audioRecorder = AudioRecorder();
   StreamSubscription<Uint8List>? _audioSub;
+  WebSocketChannel? _liveDictateChannel;
+  StreamSubscription<dynamic>? _liveDictateWsSub;
   final List<Uint8List> _recordedChunks = <Uint8List>[];
+  bool _receivedLiveTranscript = false;
 
+  // Sections:
+  // 0: Notes, 1: Alerts, 2: Assistant, 3: AI Chat,
+  // 4: Live Translate, 5: Search & Map, 6: Sort & Score, 7: Settings
   int _selectedSection = 0;
   bool _isRecording = false;
   bool _isTranscribing = false;
+  String _liveInterimTranscript = '';
   bool _isAnalyzingNotes = false;
   bool _isTestingServer = false;
   String? _aiError;
   String? _serverStatus;
   String _searchQuery = '';
   Timer? _analyzeDebounce;
+
+  // AI Chat state
+  final List<ChatMessageItem> _chatMessages = <ChatMessageItem>[];
+  ChatMode _chatMode = ChatMode.general;
+  bool _chatIncludeNote = true;
+  bool _isChatSending = false;
+  String? _chatError;
+
+  // Search & Maps initial routing state
+  String _researchInitialMode = 'search';
+  String _researchInitialQuery = '';
+
+  // Decisions triage state
+  final Map<String, NoteTriageResult> _triageByNoteId =
+      <String, NoteTriageResult>{};
+  bool _isScoringNotes = false;
+  String? _triageError;
+  bool _sortByPriority = false;
 
   String get _defaultBackendBaseUrl {
     if (_envApiBaseUrl.trim().isNotEmpty) {
@@ -381,13 +328,18 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
     await _prefs.setBool('notefy_digest', _morningDigest);
     await _prefs.setBool('notefy_deadline', _deadlineDetection);
     await _prefs.setInt('notefy_cadence', _cadence.index);
-    await _prefs.setString('notefy_server_url', _serverUrlController.text.trim());
+    await _prefs.setString(
+      'notefy_server_url',
+      _serverUrlController.text.trim(),
+    );
   }
 
   @override
   void dispose() {
     _analyzeDebounce?.cancel();
     _audioSub?.cancel();
+    _liveDictateWsSub?.cancel();
+    _liveDictateChannel?.sink.close();
     _audioRecorder.dispose();
     _titleController.removeListener(_onTitleChanged);
     _bodyController.removeListener(_onBodyChanged);
@@ -571,6 +523,147 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
     }
   }
 
+  Future<void> _sendChatMessage(String text) async {
+    final userMsg = ChatMessageItem(
+      id: 'msg-${DateTime.now().millisecondsSinceEpoch}-u',
+      role: 'user',
+      text: text,
+    );
+    setState(() {
+      _chatMessages.add(userMsg);
+      _isChatSending = true;
+      _chatError = null;
+    });
+
+    try {
+      final modeName = switch (_chatMode) {
+        ChatMode.general => 'general',
+        ChatMode.quick => 'quick',
+        ChatMode.deep => 'deep',
+        ChatMode.plan => 'plan',
+      };
+
+      final response = await http
+          .post(
+            Uri.parse('$_resolvedBackendUrl/api/ai/chat'),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'messages': _chatMessages
+                  .map((m) => <String, String>{'role': m.role, 'text': m.text})
+                  .toList(),
+              'activeNote': _activeNote != null
+                  ? <String, String>{
+                      'title': _activeNote!.title,
+                      'content': _activeNote!.content,
+                    }
+                  : null,
+              'includeNoteContext': _chatIncludeNote,
+              'mode': modeName,
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          (decoded['error'] as String?) ?? 'Chat request failed.',
+        );
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _chatMessages.add(
+          ChatMessageItem(
+            id: 'msg-${DateTime.now().millisecondsSinceEpoch}-m',
+            role: 'model',
+            text: (decoded['reply'] as String?) ?? '',
+            modelUsed: decoded['modelUsed'] as String?,
+          ),
+        );
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _chatError = _formatAiError(error));
+    } finally {
+      if (mounted) setState(() => _isChatSending = false);
+    }
+  }
+
+  Future<void> _scoreNotes({String? singleNoteId}) async {
+    final targets = singleNoteId != null
+        ? _notes.where((n) => n.id == singleNoteId).toList()
+        : _notes;
+    if (targets.isEmpty) return;
+
+    setState(() {
+      _isScoringNotes = true;
+      _triageError = null;
+    });
+
+    try {
+      final response = await http
+          .post(
+            Uri.parse('$_resolvedBackendUrl/api/ai/triage'),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'notes': targets
+                  .map(
+                    (n) => <String, String>{
+                      'id': n.id,
+                      'title': n.title,
+                      'content': n.content,
+                    },
+                  )
+                  .toList(),
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
+
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          (decoded['error'] as String?) ?? 'Note scoring failed.',
+        );
+      }
+
+      final rawResults = decoded['results'] as List<dynamic>? ?? <dynamic>[];
+      if (!mounted) return;
+      setState(() {
+        for (final item in rawResults) {
+          final parsed =
+              NoteTriageResult.fromJson(item as Map<String, dynamic>);
+          if (parsed.noteId.isNotEmpty) {
+            _triageByNoteId[parsed.noteId] = parsed;
+          }
+        }
+        if (singleNoteId == null) {
+          _selectedSection = 6;
+        }
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _triageError = _formatAiError(error));
+    } finally {
+      if (mounted) setState(() => _isScoringNotes = false);
+    }
+  }
+
+  void _sortNotesByPriority() {
+    setState(() {
+      _sortByPriority = true;
+      _notes.sort((a, b) {
+        final sA = _triageByNoteId[a.id]?.urgencyScore ?? -1;
+        final sB = _triageByNoteId[b.id]?.urgencyScore ?? -1;
+        return sB.compareTo(sA);
+      });
+    });
+    _persistNotesAndAlerts();
+  }
+
   String _formatAiError(Object error) {
     final raw = error.toString();
     if (raw.contains('Connection refused') ||
@@ -743,6 +836,48 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       }
 
       _recordedChunks.clear();
+      _receivedLiveTranscript = false;
+      _liveInterimTranscript = '';
+
+      // Open live streaming transcription WebSocket (/ws/transcribe-live)
+      try {
+        final wsBase = toWebSocketBaseUrl(_resolvedBackendUrl);
+        final channel = WebSocketChannel.connect(
+          Uri.parse('$wsBase/ws/transcribe-live'),
+        );
+        _liveDictateChannel = channel;
+        _liveDictateWsSub?.cancel();
+        _liveDictateWsSub = channel.stream.listen(
+          (raw) {
+            if (!mounted) return;
+            try {
+              final msg = jsonDecode(raw.toString()) as Map<String, dynamic>;
+              if (msg['interimTranscript'] is String) {
+                setState(() {
+                  _liveInterimTranscript =
+                      (msg['interimTranscript'] as String).trim();
+                });
+              }
+              if (msg['transcript'] is String) {
+                final text = (msg['transcript'] as String).trim();
+                if (text.isNotEmpty) {
+                  _receivedLiveTranscript = true;
+                  setState(() => _liveInterimTranscript = '');
+                  _appendTranscriptToActiveNote(text);
+                }
+              }
+            } catch (_) {
+              // Ignore malformed WS message
+            }
+          },
+          onError: (_) {
+            // Fall back silently to batch WAV transcription on stop
+          },
+        );
+      } catch (_) {
+        _liveDictateChannel = null;
+      }
+
       const config = RecordConfig(
         encoder: AudioEncoder.pcm16bits,
         sampleRate: 16000,
@@ -752,7 +887,12 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       final stream = await _audioRecorder.startStream(config);
       _audioSub?.cancel();
       _audioSub = stream.listen(
-        (chunk) => _recordedChunks.add(chunk),
+        (chunk) {
+          _recordedChunks.add(chunk);
+          _liveDictateChannel?.sink.add(
+            jsonEncode(<String, String>{'audio': base64Encode(chunk)}),
+          );
+        },
         onError: (Object error) {
           if (!mounted) return;
           setState(() {
@@ -765,6 +905,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       if (!mounted) return;
       setState(() {
         _isRecording = true;
+        _selectedSection = 0;
         _aiError = null;
       });
     } catch (error) {
@@ -783,7 +924,8 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
   Future<void> _stopAndTranscribe() async {
     setState(() {
       _isRecording = false;
-      _isTranscribing = true;
+      _liveInterimTranscript = '';
+      _isTranscribing = !_receivedLiveTranscript;
       _aiError = null;
     });
 
@@ -791,6 +933,16 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       await _audioSub?.cancel();
       _audioSub = null;
       await _audioRecorder.stop();
+      await _liveDictateWsSub?.cancel();
+      _liveDictateWsSub = null;
+      await _liveDictateChannel?.sink.close();
+      _liveDictateChannel = null;
+
+      // If live streaming already inserted finalized text, skip batch fallback
+      if (_receivedLiveTranscript) {
+        _recordedChunks.clear();
+        return;
+      }
 
       final totalBytes = _recordedChunks.fold<int>(
         0,
@@ -816,7 +968,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       }
       _recordedChunks.clear();
 
-      final wavBytes = _wrapPcmAsWav(pcmBytes);
+      final wavBytes = wrapPcmAsWav(pcmBytes);
       final response = await http
           .post(
             Uri.parse('$_resolvedBackendUrl/api/transcribe'),
@@ -881,45 +1033,14 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
     final existing = _bodyController.text;
     final separator = existing.trim().isEmpty
         ? ''
-        : (existing.endsWith('\n') || existing.endsWith(' ') ? '' : ' ');
+        : (transcript.contains('\n')
+            ? '\n\n'
+            : (existing.endsWith('\n') || existing.endsWith(' ') ? '' : ' '));
     final updated = '$existing$separator$transcript';
     _bodyController.value = TextEditingValue(
       text: updated,
       selection: TextSelection.collapsed(offset: updated.length),
     );
-  }
-
-  Uint8List _wrapPcmAsWav(
-    Uint8List pcmBytes, {
-    int sampleRate = 16000,
-    int channels = 1,
-    int bitsPerSample = 16,
-  }) {
-    final dataSize = pcmBytes.length;
-    final byteRate = sampleRate * channels * (bitsPerSample ~/ 8);
-    final blockAlign = channels * (bitsPerSample ~/ 8);
-    final wav = Uint8List(44 + dataSize);
-    final header = ByteData.view(wav.buffer);
-
-    // RIFF header
-    wav.setRange(0, 4, const <int>[0x52, 0x49, 0x46, 0x46]); // RIFF
-    header.setUint32(4, 36 + dataSize, Endian.little);
-    wav.setRange(8, 12, const <int>[0x57, 0x41, 0x56, 0x45]); // WAVE
-    // fmt subchunk
-    wav.setRange(12, 16, const <int>[0x66, 0x6D, 0x74, 0x20]); // fmt
-    header.setUint32(16, 16, Endian.little);
-    header.setUint16(20, 1, Endian.little); // PCM
-    header.setUint16(22, channels, Endian.little);
-    header.setUint32(24, sampleRate, Endian.little);
-    header.setUint32(28, byteRate, Endian.little);
-    header.setUint16(32, blockAlign, Endian.little);
-    header.setUint16(34, bitsPerSample, Endian.little);
-    // data subchunk
-    wav.setRange(36, 40, const <int>[0x64, 0x61, 0x74, 0x61]); // data
-    header.setUint32(40, dataSize, Endian.little);
-    wav.setRange(44, 44 + dataSize, pcmBytes);
-
-    return wav;
   }
 
   @override
@@ -998,71 +1119,137 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                   onPressed: () => Navigator.pop(context),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  children: [
-                    _DrawerNavTile(
-                      icon: Icons.description_outlined,
-                      label: 'Notes',
-                      selected: _selectedSection == 0,
-                      accentColor: widget.accentColor,
-                      onTap: () {
-                        setState(() => _selectedSection = 0);
-                        Navigator.pop(context);
-                      },
+              Expanded(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 330),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _DrawerNavTile(
+                          icon: Icons.description_outlined,
+                          label: 'Notes',
+                          selected: _selectedSection == 0,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 0);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.notifications_outlined,
+                          label: 'Alerts',
+                          badgeCount: _alerts.length,
+                          selected: _selectedSection == 1,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 1);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.lightbulb_outline,
+                          label: 'Assistant',
+                          selected: _selectedSection == 2,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 2);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                          child: Text(
+                            'AI Tools',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: mutedTextColor,
+                            ),
+                          ),
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.chat_bubble_outline,
+                          label: 'AI Chat',
+                          selected: _selectedSection == 3,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 3);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.translate,
+                          label: 'Live Translate',
+                          selected: _selectedSection == 4,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 4);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.explore_outlined,
+                          label: 'Search & Map',
+                          selected: _selectedSection == 5,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 5);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.checklist,
+                          label: 'Sort & Score',
+                          selected: _selectedSection == 6,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 6);
+                            Navigator.pop(context);
+                          },
+                        ),
+                        _DrawerNavTile(
+                          icon: Icons.settings_outlined,
+                          label: 'Settings',
+                          selected: _selectedSection == 7,
+                          accentColor: widget.accentColor,
+                          onTap: () {
+                            setState(() => _selectedSection = 7);
+                            Navigator.pop(context);
+                          },
+                        ),
+                      ],
                     ),
-                    _DrawerNavTile(
-                      icon: Icons.notifications_outlined,
-                      label: 'Alerts',
-                      badgeCount: _alerts.length,
-                      selected: _selectedSection == 1,
-                      accentColor: widget.accentColor,
-                      onTap: () {
-                        setState(() => _selectedSection = 1);
-                        Navigator.pop(context);
-                      },
-                    ),
-                    _DrawerNavTile(
-                      icon: Icons.lightbulb_outline,
-                      label: 'Assistant',
-                      selected: _selectedSection == 2,
-                      accentColor: widget.accentColor,
-                      onTap: () {
-                        setState(() => _selectedSection = 2);
-                        Navigator.pop(context);
-                      },
-                    ),
-                    _DrawerNavTile(
-                      icon: Icons.settings_outlined,
-                      label: 'Settings',
-                      selected: _selectedSection == 3,
-                      accentColor: widget.accentColor,
-                      onTap: () {
-                        setState(() => _selectedSection = 3);
-                        Navigator.pop(context);
-                      },
-                    ),
-                  ],
+                  ),
                 ),
               ),
               Divider(color: borderColor, height: 1),
               Builder(
                 builder: (context) {
                   final query = _searchQuery.trim().toLowerCase();
-                  final filteredNotes = query.isEmpty
+                  final matched = query.isEmpty
                       ? _notes
                       : _notes.where((note) {
                           return note.title.toLowerCase().contains(query) ||
                               note.content.toLowerCase().contains(query);
                         }).toList();
+                  final filteredNotes = _sortByPriority
+                      ? (List<NoteItem>.from(matched)
+                        ..sort((a, b) {
+                          final sA = _triageByNoteId[a.id]?.urgencyScore ?? -1;
+                          final sB = _triageByNoteId[b.id]?.urgencyScore ?? -1;
+                          return sB.compareTo(sA);
+                        }))
+                      : matched;
 
                   return Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
@@ -1074,14 +1261,34 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                                   color: mutedTextColor,
                                 ),
                               ),
-                              Text(
-                                query.isEmpty
-                                    ? '${_notes.length}'
-                                    : '${filteredNotes.length} / ${_notes.length}',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: mutedTextColor,
-                                ),
+                              Row(
+                                children: [
+                                  if (_triageByNoteId.isNotEmpty)
+                                    TextButton(
+                                      onPressed: () => setState(
+                                        () => _sortByPriority = !_sortByPriority,
+                                      ),
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                        minimumSize: const Size(0, 28),
+                                      ),
+                                      child: Text(
+                                        _sortByPriority ? 'Priority' : 'Recent',
+                                        style: const TextStyle(fontSize: 11),
+                                      ),
+                                    ),
+                                  Text(
+                                    query.isEmpty
+                                        ? '${_notes.length}'
+                                        : '${filteredNotes.length} / ${_notes.length}',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: mutedTextColor,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
@@ -1174,6 +1381,8 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                                       itemCount: filteredNotes.length,
                                       itemBuilder: (context, index) {
                                         final note = filteredNotes[index];
+                                        final triage =
+                                            _triageByNoteId[note.id];
                                         final isSelected =
                                             _selectedSection == 0 &&
                                                 note.id == _activeNoteId;
@@ -1197,9 +1406,11 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                                             ),
                                           ),
                                           subtitle: Text(
-                                            note.content.trim().isEmpty
-                                                ? note.updatedAt
-                                                : note.content,
+                                            triage != null
+                                                ? '${triage.category} · ${triage.urgencyLabel} · ${note.content.trim().isEmpty ? note.updatedAt : note.content}'
+                                                : (note.content.trim().isEmpty
+                                                    ? note.updatedAt
+                                                    : note.content),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                           ),
@@ -1257,7 +1468,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  _isRecording ? 'Recording...' : 'Transcribing...',
+                  _isRecording ? 'Listening live...' : 'Transcribing...',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -1361,6 +1572,8 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
         );
       }
 
+      final activeTriage = _triageByNoteId[_activeNote!.id];
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1382,7 +1595,33 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                       color: primaryTextColor,
                     ),
                   ),
+                  if (activeTriage != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        '${activeTriage.category} · Priority: ${activeTriage.urgencyLabel} (${activeTriage.urgencyScore.toStringAsFixed(1)}/${activeTriage.urgencyMax})',
+                        style: TextStyle(fontSize: 12, color: mutedTextColor),
+                      ),
+                    ),
                   Divider(color: borderColor, height: 1),
+                  if (_liveInterimTranscript.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: toolbarColor,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: borderColor),
+                      ),
+                      child: Text(
+                        'Live: $_liveInterimTranscript',
+                        style: TextStyle(fontSize: 12, color: mutedTextColor),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Expanded(
                     child: TextField(
@@ -1406,6 +1645,67 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
                         decoration: activeDecoration,
                       ),
                     ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // Quick AI Actions Strip right above the formatting toolbar
+          Container(
+            height: 42,
+            decoration: BoxDecoration(
+              color: surfaceColorFor(widget.darkMode),
+              border: Border(top: BorderSide(color: borderColor)),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => setState(() => _selectedSection = 3),
+                    icon: const Icon(Icons.chat_bubble_outline, size: 14),
+                    label: const Text('Ask Chat'),
+                    style: _compactAiBtnStyle,
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: _isScoringNotes
+                        ? null
+                        : () => _scoreNotes(singleNoteId: _activeNote!.id),
+                    icon: const Icon(Icons.checklist, size: 14),
+                    label: Text(_isScoringNotes ? 'Scoring...' : 'Score Note'),
+                    style: _compactAiBtnStyle,
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () => setState(() {
+                      _researchInitialMode = 'search';
+                      _researchInitialQuery = _titleController.text.trim();
+                      _selectedSection = 5;
+                    }),
+                    icon: const Icon(Icons.public, size: 14),
+                    label: const Text('Web Search'),
+                    style: _compactAiBtnStyle,
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () => setState(() {
+                      _researchInitialMode = 'maps';
+                      _researchInitialQuery = _titleController.text.trim();
+                      _selectedSection = 5;
+                    }),
+                    icon: const Icon(Icons.place_outlined, size: 14),
+                    label: const Text('Nearby Map'),
+                    style: _compactAiBtnStyle,
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () => setState(() => _selectedSection = 4),
+                    icon: const Icon(Icons.translate, size: 14),
+                    label: const Text('Translate'),
+                    style: _compactAiBtnStyle,
                   ),
                 ],
               ),
@@ -1858,6 +2158,71 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       );
     }
 
+    if (_selectedSection == 3) {
+      return AiChatView(
+        activeNote: _activeNote,
+        messages: _chatMessages,
+        chatMode: _chatMode,
+        includeNoteContext: _chatIncludeNote,
+        isSending: _isChatSending,
+        error: _chatError,
+        accentColor: widget.accentColor,
+        cardColor: cardColor,
+        borderColor: borderColor,
+        primaryTextColor: primaryTextColor,
+        mutedTextColor: mutedTextColor,
+        onChangeMode: (m) => setState(() => _chatMode = m),
+        onToggleNoteContext: (v) => setState(() => _chatIncludeNote = v),
+        onSendMessage: _sendChatMessage,
+        onClearChat: () => setState(() => _chatMessages.clear()),
+        onInsertIntoNote: _appendTranscriptToActiveNote,
+      );
+    }
+
+    if (_selectedSection == 4) {
+      return LiveTranslateView(
+        backendUrl: _resolvedBackendUrl,
+        accentColor: widget.accentColor,
+        cardColor: cardColor,
+        borderColor: borderColor,
+        primaryTextColor: primaryTextColor,
+        mutedTextColor: mutedTextColor,
+        onInsertIntoNote: _appendTranscriptToActiveNote,
+      );
+    }
+
+    if (_selectedSection == 5) {
+      return ResearchMapView(
+        backendUrl: _resolvedBackendUrl,
+        initialMode: _researchInitialMode,
+        initialQuery: _researchInitialQuery,
+        activeNote: _activeNote,
+        accentColor: widget.accentColor,
+        cardColor: cardColor,
+        borderColor: borderColor,
+        primaryTextColor: primaryTextColor,
+        mutedTextColor: mutedTextColor,
+        onInsertIntoNote: _appendTranscriptToActiveNote,
+      );
+    }
+
+    if (_selectedSection == 6) {
+      return TriageView(
+        notes: _notes,
+        triageByNoteId: _triageByNoteId,
+        isScoring: _isScoringNotes,
+        error: _triageError,
+        accentColor: widget.accentColor,
+        cardColor: cardColor,
+        borderColor: borderColor,
+        primaryTextColor: primaryTextColor,
+        mutedTextColor: mutedTextColor,
+        onScoreAllNotes: () => _scoreNotes(),
+        onSortNotesByPriority: _sortNotesByPriority,
+        onOpenNote: _selectNote,
+      );
+    }
+
     // Settings
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -2009,7 +2374,7 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
               ),
               const SizedBox(height: 4),
               Text(
-                'Used for voice transcription and AI note alerts. Set API_BASE_URL at build time or point to your running server.',
+                'Used for live transcription, translation, chat, search, maps, and scoring.',
                 style: TextStyle(fontSize: 12, color: mutedTextColor),
               ),
               const SizedBox(height: 12),
@@ -2068,6 +2433,16 @@ class _NotepadShellPageState extends State<NotepadShellPage> {
       ],
     );
   }
+
+  static final ButtonStyle _compactAiBtnStyle = OutlinedButton.styleFrom(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    minimumSize: const Size(0, 32),
+    textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+  );
+
+  Color surfaceColorFor(bool dark) =>
+      dark ? const Color(0xFF020617) : Colors.white;
 }
 
 class _DrawerNavTile extends StatelessWidget {
@@ -2090,12 +2465,14 @@ class _DrawerNavTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListTile(
+      dense: true,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       tileColor: selected ? accentColor.withAlpha(31) : null,
-      leading: Icon(icon, color: selected ? accentColor : null),
+      leading: Icon(icon, size: 20, color: selected ? accentColor : null),
       title: Text(
         label,
         style: TextStyle(
+          fontSize: 13,
           fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
           color: selected ? accentColor : null,
         ),

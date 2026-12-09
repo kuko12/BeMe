@@ -8,10 +8,15 @@ import { applyThemeToDocument } from './theme';
 import {
   AlertItem,
   AssistantPreferences,
+  ChatMessage,
+  ChatMode,
   NavTab,
   NoteItem,
+  NoteTriageResult,
+  ResearchMode,
   ThemeSettings,
 } from './types';
+import { float32PcmToBase64 } from './utils/audioPcm';
 
 const THEME_STORAGE_KEY = 'notefy_theme_settings';
 
@@ -105,8 +110,11 @@ export default function App() {
   });
   const [theme, setTheme] = useState<ThemeSettings>(loadInitialTheme);
 
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [liveInterimTranscript, setLiveInterimTranscript] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceInsertToken, setVoiceInsertToken] = useState<{
     id: number;
@@ -118,9 +126,33 @@ export default function App() {
   const [aiError, setAiError] = useState<string | null>(null);
   const [liveToastAlert, setLiveToastAlert] = useState<AlertItem | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  // AI Chat state
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatMode, setChatMode] = useState<ChatMode>('general');
+  const [chatIncludeNote, setChatIncludeNote] = useState(true);
+  const [isChatSending, setIsChatSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  // Search & Maps state
+  const [researchMode, setResearchMode] = useState<ResearchMode>('search');
+  const [researchQuery, setResearchQuery] = useState('');
+
+  // Decisions API triage state
+  const [triageByNoteId, setTriageByNoteId] = useState<
+    Record<string, NoteTriageResult>
+  >({});
+  const [isScoringNotes, setIsScoringNotes] = useState(false);
+  const [triageError, setTriageError] = useState<string | null>(null);
+  const [sortByPriority, setSortByPriority] = useState(false);
+
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveCtxRef = useRef<AudioContext | null>(null);
+  const liveProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const isLiveRecordingRef = useRef(false);
+  const activeNoteIdRef = useRef(activeNoteId);
+  const insertCounterRef = useRef(1);
+
   const analyzeDebounceRef = useRef<number | null>(null);
   const hasInteractedRef = useRef(false);
   const alertsRef = useRef<AlertItem[]>(INITIAL_ALERTS);
@@ -128,6 +160,17 @@ export default function App() {
   useEffect(() => {
     alertsRef.current = alerts;
   }, [alerts]);
+
+  useEffect(() => {
+    activeNoteIdRef.current = activeNoteId;
+  }, [activeNoteId]);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () =>
+      window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   useEffect(() => {
     applyThemeToDocument(theme);
@@ -138,16 +181,52 @@ export default function App() {
     }
   }, [theme]);
 
+  const stopLiveDictation = useCallback(() => {
+    isLiveRecordingRef.current = false;
+    setIsRecording(false);
+    setLiveInterimTranscript('');
+
+    if (liveProcessorRef.current) {
+      try {
+        liveProcessorRef.current.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      liveProcessorRef.current.onaudioprocess = null;
+      liveProcessorRef.current = null;
+    }
+
+    if (liveStreamRef.current) {
+      liveStreamRef.current.getTracks().forEach((track) => track.stop());
+      liveStreamRef.current = null;
+    }
+
+    if (liveCtxRef.current) {
+      if (liveCtxRef.current.state !== 'closed') {
+        void liveCtxRef.current.close();
+      }
+      liveCtxRef.current = null;
+    }
+
+    if (liveWsRef.current) {
+      if (
+        liveWsRef.current.readyState === WebSocket.OPEN ||
+        liveWsRef.current.readyState === WebSocket.CONNECTING
+      ) {
+        liveWsRef.current.close();
+      }
+      liveWsRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
+      stopLiveDictation();
       if (analyzeDebounceRef.current !== null) {
         window.clearTimeout(analyzeDebounceRef.current);
       }
     };
-  }, []);
+  }, [stopLiveDictation]);
 
   useEffect(() => {
     if (!liveToastAlert) return;
@@ -160,6 +239,36 @@ export default function App() {
   const activeNote = useMemo(
     () => notes.find((note) => note.id === activeNoteId) ?? notes[0] ?? null,
     [notes, activeNoteId],
+  );
+
+  const insertTextIntoActiveNote = useCallback(
+    (textToInsert: string) => {
+      const cleaned = textToInsert.trim();
+      if (!cleaned) return;
+      hasInteractedRef.current = true;
+      let targetId = activeNoteIdRef.current;
+
+      if (!targetId || !notes.some((n) => n.id === targetId)) {
+        targetId = `note-${Date.now()}`;
+        const newNote: NoteItem = {
+          id: targetId,
+          title: '',
+          content: cleaned.replace(/\n/g, '<br>'),
+          updatedAt: 'Just now',
+        };
+        setNotes((prev) => [newNote, ...prev]);
+        setActiveNoteId(targetId);
+        activeNoteIdRef.current = targetId;
+      } else {
+        setVoiceInsertToken({
+          id: ++insertCounterRef.current,
+          noteId: targetId,
+          text: cleaned,
+        });
+      }
+      setActiveTab('notes');
+    },
+    [notes],
   );
 
   const runAiAnalysis = useCallback(
@@ -311,132 +420,286 @@ export default function App() {
     setTheme((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const transcribeRecordedAudio = useCallback(
-    async (audioBlob: Blob, mimeType: string) => {
+  // Pre-recorded audio file upload -> batch transcription (gemini-3.5-transcribe)
+  const handleTranscribeAudioFile = useCallback(
+    async (file: File) => {
       setIsTranscribing(true);
       setVoiceError(null);
       try {
-        const audioBase64 = await blobToBase64(audioBlob);
+        const audioBase64 = await blobToBase64(file);
         const res = await fetch('/api/transcribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audioBase64, mimeType }),
+          body: JSON.stringify({
+            audioBase64,
+            mimeType: file.type || 'audio/mp3',
+          }),
         });
-
         const payload = (await res.json()) as {
           text?: string;
           error?: string;
         };
-
         if (!res.ok) {
-          throw new Error(payload.error || 'Voice transcription failed.');
+          throw new Error(payload.error || 'Audio file transcription failed.');
         }
-
         const transcript = (payload.text ?? '').trim();
         if (!transcript) {
-          setVoiceError('No speech detected in the recording.');
+          setVoiceError('No speech detected in the audio file.');
           return;
         }
-
-        hasInteractedRef.current = true;
-        let targetNoteId = activeNote?.id ?? '';
-        if (!targetNoteId) {
-          targetNoteId = `note-${Date.now()}`;
-          const newNote: NoteItem = {
-            id: targetNoteId,
-            title: '',
-            content: transcript,
-            updatedAt: 'Just now',
-          };
-          setNotes((prev) => [newNote, ...prev]);
-          setActiveNoteId(targetNoteId);
-        } else {
-          setVoiceInsertToken({
-            id: Date.now(),
-            noteId: targetNoteId,
-            text: transcript,
-          });
-        }
-        setActiveTab('notes');
+        insertTextIntoActiveNote(transcript);
       } catch (err) {
         setVoiceError(
-          err instanceof Error ? err.message : 'Unable to transcribe recording.',
+          err instanceof Error
+            ? err.message
+            : 'Unable to transcribe uploaded audio file.',
         );
       } finally {
         setIsTranscribing(false);
       }
     },
-    [activeNote],
+    [insertTextIntoActiveNote],
   );
 
+  // Live streaming voice dictation via Footer mic button (gemini-3.5-transcribe-live)
   const handleToggleRecord = useCallback(async () => {
     setVoiceError(null);
 
-    if (isRecording && mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
+    if (isLiveRecordingRef.current) {
+      stopLiveDictation();
       return;
     }
 
     if (
       typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
+      !navigator.mediaDevices?.getUserMedia
     ) {
-      setVoiceError('Audio recording is not supported in this browser.');
+      setVoiceError('Live microphone capture is not supported in this browser.');
       return;
     }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
+      liveStreamRef.current = stream;
 
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-      ];
-      const mimeType =
-        preferredTypes.find((type) => MediaRecorder.isTypeSupported(type)) ?? '';
+      const audioCtx = new AudioContext({ sampleRate: 16000 });
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+      liveCtxRef.current = audioCtx;
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(
+        `${wsProtocol}//${window.location.host}/ws/transcribe-live`,
+      );
+      liveWsRef.current = ws;
 
-      mediaRecorderRef.current = recorder;
+      ws.onopen = () => {
+        isLiveRecordingRef.current = true;
+        setIsRecording(true);
+        setActiveTab('notes');
 
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
+        const source = audioCtx.createMediaStreamSource(stream);
+        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        liveProcessorRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (!isLiveRecordingRef.current) return;
+          const socket = liveWsRef.current;
+          if (!socket || socket.readyState !== WebSocket.OPEN) return;
+          const base64 = float32PcmToBase64(event.inputBuffer.getChannelData(0));
+          socket.send(JSON.stringify({ audio: base64 }));
+        };
+
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as {
+            interimTranscript?: string;
+            transcript?: string;
+            error?: string;
+          };
+          if (msg.error) {
+            setVoiceError(msg.error);
+            stopLiveDictation();
+            return;
+          }
+          if (typeof msg.interimTranscript === 'string') {
+            setLiveInterimTranscript(msg.interimTranscript.trim());
+          }
+          if (typeof msg.transcript === 'string' && msg.transcript.trim()) {
+            setLiveInterimTranscript('');
+            insertTextIntoActiveNote(msg.transcript.trim());
+          }
+        } catch {
+          // Ignore malformed WS payloads
         }
       };
 
-      recorder.onstop = () => {
-        stream.getTracks().forEach((track) => track.stop());
-        mediaStreamRef.current = null;
-        const resolvedMime = recorder.mimeType || mimeType || 'audio/webm';
-        const audioBlob = new Blob(audioChunksRef.current, {
-          type: resolvedMime,
-        });
-        audioChunksRef.current = [];
-        if (audioBlob.size > 0) {
-          void transcribeRecordedAudio(audioBlob, resolvedMime);
-        }
+      ws.onerror = () => {
+        setVoiceError('Live dictation WebSocket failed to connect.');
+        stopLiveDictation();
       };
 
-      recorder.start();
-      setIsRecording(true);
+      ws.onclose = () => {
+        if (isLiveRecordingRef.current) {
+          stopLiveDictation();
+        }
+      };
     } catch {
       setVoiceError(
-        'Microphone access was denied. Allow microphone access to record voice notes.',
+        'Microphone access was denied. Allow microphone access to stream voice dictation.',
       );
-      setIsRecording(false);
+      stopLiveDictation();
     }
-  }, [isRecording, transcribeRecordedAudio]);
+  }, [insertTextIntoActiveNote, stopLiveDictation]);
+
+  const handleSendChatMessage = useCallback(
+    async (text: string) => {
+      const userMessage: ChatMessage = {
+        id: `msg-${Date.now()}-u`,
+        role: 'user',
+        text,
+      };
+      const nextHistory = [...chatMessages, userMessage];
+      setChatMessages(nextHistory);
+      setIsChatSending(true);
+      setChatError(null);
+
+      try {
+        const res = await fetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: nextHistory.map((m) => ({
+              role: m.role,
+              text: m.text,
+            })),
+            activeNote: activeNote
+              ? { title: activeNote.title, content: activeNote.content }
+              : null,
+            includeNoteContext: chatIncludeNote,
+            mode: chatMode,
+          }),
+        });
+        const data = (await res.json()) as {
+          reply?: string;
+          modelUsed?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Chat request failed.');
+        }
+
+        const assistantMsg: ChatMessage = {
+          id: `msg-${Date.now()}-m`,
+          role: 'model',
+          text: data.reply || 'No response generated.',
+          modelUsed: data.modelUsed,
+        };
+        setChatMessages((prev) => [...prev, assistantMsg]);
+      } catch (err) {
+        setChatError(
+          err instanceof Error ? err.message : 'Unable to send chat message.',
+        );
+      } finally {
+        setIsChatSending(false);
+      }
+    },
+    [chatMessages, activeNote, chatIncludeNote, chatMode],
+  );
+
+  const handleScoreNotes = useCallback(
+    async (singleNoteId?: string) => {
+      const targetNotes = singleNoteId
+        ? notes.filter((n) => n.id === singleNoteId)
+        : notes;
+      if (targetNotes.length === 0) return;
+
+      setIsScoringNotes(true);
+      setTriageError(null);
+      try {
+        const res = await fetch('/api/ai/triage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ notes: targetNotes }),
+        });
+        const data = (await res.json()) as {
+          results?: NoteTriageResult[];
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to score notes.');
+        }
+
+        const items = Array.isArray(data.results) ? data.results : [];
+        setTriageByNoteId((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            next[item.noteId] = item;
+          }
+          return next;
+        });
+
+        if (!singleNoteId) {
+          setActiveTab('triage');
+        }
+      } catch (err) {
+        setTriageError(
+          err instanceof Error ? err.message : 'Failed to score notes.',
+        );
+      } finally {
+        setIsScoringNotes(false);
+      }
+    },
+    [notes],
+  );
+
+  const handleSortNotesByPriority = useCallback(() => {
+    setSortByPriority(true);
+    setNotes((prev) =>
+      [...prev].sort((a, b) => {
+        const scoreA = triageByNoteId[a.id]?.urgencyScore ?? -1;
+        const scoreB = triageByNoteId[b.id]?.urgencyScore ?? -1;
+        return scoreB - scoreA;
+      }),
+    );
+  }, [triageByNoteId]);
+
+  const handleOpenResearch = useCallback(
+    (mode: ResearchMode, initialQuery?: string) => {
+      setResearchMode(mode);
+      if (typeof initialQuery === 'string' && initialQuery.trim()) {
+        setResearchQuery(initialQuery.trim());
+      }
+      setActiveTab('research');
+    },
+    [],
+  );
 
   return (
     <div className="h-dvh flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* Case A Mandatory Google Maps Demo Key Quota Banner */}
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm shrink-0">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
       <Header
         onOpenMenu={() => setIsMenuOpen(true)}
         alertCount={alerts.length}
@@ -448,6 +711,9 @@ export default function App() {
         notes={notes}
         activeNoteId={activeNote?.id ?? ''}
         alertCount={alerts.length}
+        triageByNoteId={triageByNoteId}
+        sortByPriority={sortByPriority}
+        onToggleSortByPriority={() => setSortByPriority((prev) => !prev)}
         onClose={() => setIsMenuOpen(false)}
         onSelectTab={setActiveTab}
         onSelectNote={setActiveNoteId}
@@ -518,14 +784,26 @@ export default function App() {
 
       <Body
         activeTab={activeTab}
+        notes={notes}
         activeNote={activeNote}
         alerts={alerts}
         preferences={preferences}
         theme={theme}
         voiceInsertToken={voiceInsertToken}
+        liveInterimTranscript={liveInterimTranscript}
         voiceError={voiceError}
         isAnalyzingNotes={isAnalyzingNotes}
         aiError={aiError}
+        chatMessages={chatMessages}
+        chatMode={chatMode}
+        chatIncludeNote={chatIncludeNote}
+        isChatSending={isChatSending}
+        chatError={chatError}
+        researchMode={researchMode}
+        researchQuery={researchQuery}
+        triageByNoteId={triageByNoteId}
+        isScoringNotes={isScoringNotes}
+        triageError={triageError}
         onDismissVoiceError={() => setVoiceError(null)}
         onDismissAiError={() => setAiError(null)}
         onAnalyzeNotes={() => {
@@ -538,6 +816,24 @@ export default function App() {
         onUpdatePreferences={handleUpdatePreferences}
         onUpdateTheme={handleUpdateTheme}
         onSelectTab={setActiveTab}
+        onTranscribeAudioFile={(file) => {
+          void handleTranscribeAudioFile(file);
+        }}
+        onChangeChatMode={setChatMode}
+        onToggleChatNoteContext={setChatIncludeNote}
+        onSendChatMessage={(msg) => {
+          void handleSendChatMessage(msg);
+        }}
+        onClearChat={() => setChatMessages([])}
+        onDismissChatError={() => setChatError(null)}
+        onInsertIntoActiveNote={insertTextIntoActiveNote}
+        onOpenResearch={handleOpenResearch}
+        onChangeResearchMode={setResearchMode}
+        onScoreNotes={(singleId) => {
+          void handleScoreNotes(singleId);
+        }}
+        onSortNotesByPriority={handleSortNotesByPriority}
+        onDismissTriageError={() => setTriageError(null)}
       />
 
       <Footer

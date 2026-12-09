@@ -11,3 +11,4 @@ flutter_app/build/
 flutter_app/.dart_tool/
 flutter_app/.flutter-plugins*
 public/assets/aistudio/
+.gmp_cache/

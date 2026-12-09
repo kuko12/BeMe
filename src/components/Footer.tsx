@@ -20,7 +20,7 @@ export function Footer({
         <div className="justify-self-start min-w-0">
           {isRecording && (
             <span className="text-xs font-medium text-red-600 dark:text-red-400 whitespace-nowrap">
-              Recording...
+              Listening live...
             </span>
           )}
           {!isRecording && isTranscribing && (
@@ -30,7 +30,7 @@ export function Footer({
           )}
         </div>
 
-        {/* Center: Red circle voice-to-text button */}
+        {/* Center: Red circle live voice-to-text button */}
         <div className="justify-self-center">
           <button
             type="button"
@@ -40,8 +40,8 @@ export function Footer({
               isTranscribing
                 ? 'Transcribing voice recording'
                 : isRecording
-                  ? 'Stop voice recording'
-                  : 'Record voice to text'
+                  ? 'Stop live dictation'
+                  : 'Start live voice dictation'
             }
             aria-pressed={isRecording}
             className={`flex h-11 w-11 items-center justify-center rounded-full bg-red-600 text-white shadow-sm transition-all duration-150 hover:bg-red-700 active:scale-[0.95] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-950 ${

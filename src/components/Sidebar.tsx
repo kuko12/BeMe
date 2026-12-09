@@ -1,6 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bell, FileText, Lightbulb, Search, Settings, Trash2, X } from 'lucide-react';
-import { NavTab, NoteItem } from '../types';
+import {
+  ArrowUpDown,
+  Bell,
+  Compass,
+  FileText,
+  Languages,
+  Lightbulb,
+  ListChecks,
+  MessageSquare,
+  Search,
+  Settings,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { NavTab, NoteItem, NoteTriageResult } from '../types';
 import { stripHtmlToText } from '../utils/sanitizeHtml';
 
 interface SidebarProps {
@@ -9,13 +22,16 @@ interface SidebarProps {
   notes: NoteItem[];
   activeNoteId: string;
   alertCount: number;
+  triageByNoteId: Record<string, NoteTriageResult>;
+  sortByPriority: boolean;
+  onToggleSortByPriority: () => void;
   onClose: () => void;
   onSelectTab: (tab: NavTab) => void;
   onSelectNote: (noteId: string) => void;
   onDeleteNote: (noteId: string) => void;
 }
 
-const MENU_ITEMS: {
+const WORKSPACE_ITEMS: {
   id: NavTab;
   label: string;
   icon: typeof FileText;
@@ -23,7 +39,17 @@ const MENU_ITEMS: {
   { id: 'notes', label: 'Notes', icon: FileText },
   { id: 'alerts', label: 'Alerts', icon: Bell },
   { id: 'assistant', label: 'Assistant', icon: Lightbulb },
-  { id: 'settings', label: 'Settings', icon: Settings },
+];
+
+const AI_TOOL_ITEMS: {
+  id: NavTab;
+  label: string;
+  icon: typeof FileText;
+}[] = [
+  { id: 'chat', label: 'AI Chat', icon: MessageSquare },
+  { id: 'translate', label: 'Live Translate', icon: Languages },
+  { id: 'research', label: 'Search & Map', icon: Compass },
+  { id: 'triage', label: 'Sort & Score', icon: ListChecks },
 ];
 
 export function Sidebar({
@@ -32,6 +58,9 @@ export function Sidebar({
   notes,
   activeNoteId,
   alertCount,
+  triageByNoteId,
+  sortByPriority,
+  onToggleSortByPriority,
   onClose,
   onSelectTab,
   onSelectNote,
@@ -50,19 +79,75 @@ export function Sidebar({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const hasScores = Object.keys(triageByNoteId).length > 0;
+
   const filteredNotes = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return notes;
-    return notes.filter((note) => {
-      const titleMatch = note.title.toLowerCase().includes(query);
-      const bodyMatch = stripHtmlToText(note.content)
-        .toLowerCase()
-        .includes(query);
-      return titleMatch || bodyMatch;
+    const matched = !query
+      ? notes
+      : notes.filter((note) => {
+          const titleMatch = note.title.toLowerCase().includes(query);
+          const bodyMatch = stripHtmlToText(note.content)
+            .toLowerCase()
+            .includes(query);
+          return titleMatch || bodyMatch;
+        });
+
+    if (!sortByPriority) return matched;
+    return [...matched].sort((a, b) => {
+      const scoreA = triageByNoteId[a.id]?.urgencyScore ?? -1;
+      const scoreB = triageByNoteId[b.id]?.urgencyScore ?? -1;
+      return scoreB - scoreA;
     });
-  }, [notes, searchQuery]);
+  }, [notes, searchQuery, sortByPriority, triageByNoteId]);
 
   if (!isOpen) return null;
+
+  const renderNavButton = (item: {
+    id: NavTab;
+    label: string;
+    icon: typeof FileText;
+  }) => {
+    const Icon = item.icon;
+    const isActive = activeTab === item.id;
+    return (
+      <li key={item.id}>
+        <button
+          type="button"
+          onClick={() => {
+            onSelectTab(item.id);
+            onClose();
+          }}
+          style={
+            isActive
+              ? {
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-soft-text)',
+                }
+              : undefined
+          }
+          className={`flex w-full min-h-[44px] items-center justify-between rounded-lg px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+            isActive
+              ? ''
+              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+          }`}
+        >
+          <span className="flex items-center gap-3">
+            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{item.label}</span>
+          </span>
+          {item.id === 'alerts' && alertCount > 0 && (
+            <span
+              className="text-xs font-semibold tabular-nums"
+              style={{ color: 'var(--accent-soft-text)' }}
+            >
+              {alertCount}
+            </span>
+          )}
+        </button>
+      </li>
+    );
+  };
 
   return (
     <div
@@ -79,7 +164,7 @@ export function Sidebar({
       />
 
       <aside className="relative z-10 flex h-full w-[290px] max-w-[82vw] flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-xl">
-        <div className="flex h-[52px] items-center justify-end border-b border-slate-200 dark:border-slate-800 px-3">
+        <div className="flex h-[52px] items-center justify-end border-b border-slate-200 dark:border-slate-800 px-3 shrink-0">
           <button
             type="button"
             onClick={onClose}
@@ -92,51 +177,30 @@ export function Sidebar({
 
         <nav
           aria-label="Menu sections"
-          className="p-3 border-b border-slate-200 dark:border-slate-800"
+          className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-3 overflow-y-auto max-h-[55%] shrink-0"
         >
-          <ul className="flex flex-col gap-1">
-            {MENU_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeTab === item.id;
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectTab(item.id);
-                      onClose();
-                    }}
-                    style={
-                      isActive
-                        ? {
-                            backgroundColor: 'var(--accent-soft)',
-                            color: 'var(--accent-soft-text)',
-                          }
-                        : undefined
-                    }
-                    className={`flex w-full min-h-[44px] items-center justify-between rounded-lg px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                      isActive
-                        ? ''
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>{item.label}</span>
-                    </span>
-                    {item.id === 'alerts' && alertCount > 0 && (
-                      <span
-                        className="text-xs font-semibold tabular-nums"
-                        style={{ color: 'var(--accent-soft-text)' }}
-                      >
-                        {alertCount}
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
+          <ul className="flex flex-col gap-0.5">
+            {WORKSPACE_ITEMS.map(renderNavButton)}
           </ul>
+
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+            <p className="px-3 pb-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+              AI Tools
+            </p>
+            <ul className="flex flex-col gap-0.5">
+              {AI_TOOL_ITEMS.map(renderNavButton)}
+            </ul>
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+            <ul className="flex flex-col gap-0.5">
+              {renderNavButton({
+                id: 'settings',
+                label: 'Settings',
+                icon: Settings,
+              })}
+            </ul>
+          </div>
         </nav>
 
         <div className="flex-1 overflow-y-auto p-3">
@@ -144,11 +208,29 @@ export function Sidebar({
             <h2 className="font-display text-xs font-semibold text-slate-500 dark:text-slate-400">
               Saved Notes
             </h2>
-            <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
-              {searchQuery.trim()
-                ? `${filteredNotes.length} / ${notes.length}`
-                : notes.length}
-            </span>
+            <div className="flex items-center gap-2">
+              {hasScores && (
+                <button
+                  type="button"
+                  onClick={onToggleSortByPriority}
+                  title="Toggle priority sort"
+                  style={
+                    sortByPriority
+                      ? { color: 'var(--accent-soft-text)' }
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                >
+                  <ArrowUpDown className="h-3 w-3" aria-hidden="true" />
+                  <span>{sortByPriority ? 'Priority' : 'Recent'}</span>
+                </button>
+              )}
+              <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                {searchQuery.trim()
+                  ? `${filteredNotes.length} / ${notes.length}`
+                  : notes.length}
+              </span>
+            </div>
           </div>
 
           <div className="relative mb-2.5">
@@ -200,8 +282,10 @@ export function Sidebar({
           ) : (
             <ul className="flex flex-col gap-1">
               {filteredNotes.map((note) => {
-                const isSelected = activeTab === 'notes' && activeNoteId === note.id;
+                const isSelected =
+                  activeTab === 'notes' && activeNoteId === note.id;
                 const previewText = stripHtmlToText(note.content);
+                const triage = triageByNoteId[note.id];
                 return (
                   <li
                     key={note.id}
@@ -224,7 +308,9 @@ export function Sidebar({
                         {note.title.trim() || 'Untitled note'}
                       </p>
                       <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                        {previewText || note.updatedAt}
+                        {triage
+                          ? `${triage.category} · ${triage.urgencyLabel} · ${previewText || note.updatedAt}`
+                          : previewText || note.updatedAt}
                       </p>
                     </button>
                     <button
