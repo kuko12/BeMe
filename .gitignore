@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.dart_tool/
+flutter_app/build/
+flutter_app/.dart_tool/
+flutter_app/.flutter-plugins*

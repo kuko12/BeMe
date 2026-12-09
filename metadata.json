@@ -1,0 +1,6 @@
+{
+  "name": "Notefy",
+  "description": "Mobile-first notepad layout with an AI assistant notification surface, structured into Header, Body, and Footer.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
